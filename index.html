@@ -1,0 +1,1646 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>땡! 할리갈리</title>
+<!-- Tailwind CSS CDN -->
+<script src="https://cdn.tailwindcss.com"></script>
+<!-- Firebase SDKs -->
+<script type="module">
+// Firebase SDKs
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+import {
+getAuth,
+signInAnonymously,
+onAuthStateChanged,
+signInWithCustomToken
+} from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+import {
+getFirestore,
+doc,
+getDoc,
+setDoc,
+updateDoc,
+onSnapshot,
+collection,
+serverTimestamp,
+runTransaction,
+deleteDoc,
+setLogLevel as setFirestoreLogLevel
+} from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    // --- Firebase Config ---
+    // These variables are magically provided by the environment.
+    const firebaseConfigStr = typeof __firebase_config !== 'undefined' ? __firebase_config : '{}';
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+    
+    let app, auth, db;
+    let currentUserId = null;
+    let currentRoomId = null;
+    let roomUnsubscribe = null; // To stop listening to room changes
+    let localGameState = null; // Local copy of the game state
+    
+    // --- AI Game State ---
+    let isAIGame = false;
+    let aiGameLoopInterval = null;
+    let humanPlayerId = 'human-player'; // Special ID for AI mode
+
+    // --- DOM Elements ---
+    const screens = {};
+    const elements = {};
+
+    // --- Game Constants ---
+    const FRUITS = ['banana', 'strawberry', 'lime', 'plum'];
+    const COUNTS = [1, 2, 3, 4, 5];
+    const DECK_DISTRIBUTION = [5, 3, 3, 2, 1]; // 5x 1s, 3x 2s, 3x 3s, 2x 4s, 1x 5s for each fruit
+
+    // --- Utility Functions ---
+    
+    /**
+     * Shows a specific screen and hides all others.
+     * @param {string} screenId - The ID of the screen to show (e.g., 'lobby-screen').
+     */
+    function showScreen(screenId) {
+        Object.values(screens).forEach(screen => {
+            if (screen) screen.classList.add('hidden');
+        });
+        if (screens[screenId]) {
+            screens[screenId].classList.remove('hidden');
+        } else {
+            console.warn(`Screen with ID "${screenId}" not found.`);
+        }
+    }
+
+    /**
+     * Creates and shuffles a full 56-card Halli Galli deck.
+     * @returns {Array<Object>} A shuffled array of card objects.
+     */
+    function createShuffledDeck() {
+        let deck = [];
+        for (const fruit of FRUITS) {
+            for (let i = 0; i < COUNTS.length; i++) {
+                const count = COUNTS[i];
+                const numCards = DECK_DISTRIBUTION[i];
+                for (let j = 0; j < numCards; j++) {
+                    deck.push({ fruit, count });
+                }
+            }
+        }
+        
+        // Fisher-Yates Shuffle
+        for (let i = deck.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [deck[i], deck[j]] = [deck[j], deck[i]];
+        }
+        return deck;
+    }
+
+    /**
+     * Generates a 6-character room code.
+     * @returns {string} A 6-character alphanumeric code.
+     */
+    function generateRoomCode() {
+        return Math.random().toString(36).substring(2, 8).toUpperCase();
+    }
+
+    /**
+     * Renders the fruit emoji content based on card data.
+     * @param {Object} card - The card object { fruit, count }.
+     * @returns {string} HTML string for the emoji display.
+     */
+    function renderCardContent(card) {
+        if (!card) return '<div class="w-full h-full bg-gray-200 rounded-lg"></div>';
+
+        const fruitEmoji = {
+            banana: '🍌',
+            strawberry: '🍓',
+            lime: '🍋', // Using lemon for lime
+            plum: '🍇'   // Using grape for plum
+        };
+        
+        // Grid layout classes for different fruit counts
+        const gridClasses = {
+            1: 'grid-cols-1 grid-rows-1',
+            2: 'grid-cols-2 grid-rows-1',
+            3: 'grid-cols-3 grid-rows-1',
+            4: 'grid-cols-2 grid-rows-2',
+            5: 'grid-cols-3 grid-rows-2' // 5 items in a 3x2 grid
+        };
+        
+        let icons = '';
+        const emoji = fruitEmoji[card.fruit] || '❓';
+        for(let i = 0; i < card.count; i++) {
+            // Responsive emoji size
+            icons += `<div class="text-2xl md:text-3xl leading-none flex items-center justify-center">${emoji}</div>`;
+        }
+
+        const layoutClass = gridClasses[card.count] || 'grid-cols-1 grid-rows-1';
+
+        return `
+            <div class="w-full h-full p-1 grid ${layoutClass} gap-0 place-items-center overflow-hidden">
+                ${icons}
+            </div>
+        `;
+    }
+
+    /**
+     * Checks the total count of each fruit on the table.
+     * @param {Array<Object|null>} openCards - Array of open cards from all players.
+     * @returns {boolean} True if any fruit count is exactly 5, false otherwise.
+     */
+    function checkHalliGalli(openCards) {
+        const counts = { banana: 0, strawberry: 0, lime: 0, plum: 0 };
+        for (const card of openCards) {
+            if (card) {
+                counts[card.fruit] += card.count;
+            }
+        }
+        return Object.values(counts).some(count => count === 5);
+    }
+
+    /**
+     * Shows the bell hit result modal.
+     * @param {string} hitterName - The name of the player who hit the bell.
+     * @param {boolean} isCorrect - Whether the hit was correct.
+     * @param {string} consequenceText - Text describing what happened (e.g., "카드를 모두 가져옵니다!").
+     */
+    function showBellResult(hitterName, isCorrect, consequenceText) {
+        const modal = elements.bellResultModal;
+        const content = elements.bellResultContent;
+        const title = elements.bellResultTitle;
+        const hitter = elements.bellResultHitter;
+        const consequence = elements.bellResultConsequence;
+
+        if (!modal || !content || !title || !hitter || !consequence) return;
+
+        // Set content
+        title.textContent = isCorrect ? "정답!" : "오답!";
+        hitter.textContent = `${hitterName}님이 종을 쳤습니다.`;
+        consequence.textContent = consequenceText;
+
+        // Set colors
+        content.classList.remove('bg-green-500', 'bg-red-500');
+        content.classList.add(isCorrect ? 'bg-green-500' : 'bg-red-500');
+        content.classList.add('text-white');
+
+        // Show modal
+        modal.classList.remove('hidden');
+
+        // Hide message box if it's showing (to prevent overlap)
+        if (elements.messageBox.timeoutId) {
+            clearTimeout(elements.messageBox.timeoutId);
+        }
+        if (elements.messageBox.hideTimeoutId) {
+            clearTimeout(elements.messageBox.hideTimeoutId);
+        }
+        elements.messageBox.classList.add('hidden', 'opacity-0');
+
+
+        // Hide modal after a delay
+        setTimeout(() => {
+            modal.classList.add('hidden');
+        }, 2500); // Show for 2.5 seconds
+    }
+
+    /**
+     * Shows a temporary message on the screen.
+     * @param {string} message - The message to display.
+     * @param {boolean} [isError=false] - If true, shows error styling.
+     */
+    function showMessage(message, isError = false) {
+        if (!elements.messageBox) return;
+        // Clear any existing timeouts
+        if (elements.messageBox.timeoutId) {
+            clearTimeout(elements.messageBox.timeoutId);
+        }
+        if (elements.messageBox.hideTimeoutId) {
+            clearTimeout(elements.messageBox.hideTimeoutId);
+        }
+        
+        elements.messageBox.textContent = message;
+        elements.messageBox.classList.remove('hidden', 'bg-red-500', 'bg-blue-500', 'opacity-0');
+        elements.messageBox.classList.add(isError ? 'bg-red-500' : 'bg-blue-500');
+        
+        elements.messageBox.timeoutId = setTimeout(() => {
+            elements.messageBox.classList.add('opacity-0');
+            // Wait for transition to end before hiding
+            elements.messageBox.hideTimeoutId = setTimeout(() => elements.messageBox.classList.add('hidden'), 500);
+        }, 2500);
+    }
+
+    // --- Firebase Functions ---
+
+    /**
+     * Initializes Firebase app, auth, and Firestore.
+     * Sets up the auth state listener.
+     */
+    async function initFirebase() {
+        try {
+            const firebaseConfig = JSON.parse(firebaseConfigStr);
+            if (!firebaseConfig.apiKey) {
+                console.error("Firebase config is missing or invalid. __firebase_config was not injected.");
+                throw new Error("Firebase config is missing or invalid.");
+            }
+            console.log("Firebase config loaded with API key:", firebaseConfig.apiKey ? "Loaded" : "MISSING");
+            
+            app = initializeApp(firebaseConfig);
+            auth = getAuth(app);
+            db = getFirestore(app);
+
+            // Enable debug logging
+            console.log("Using appId:", appId);
+            // setFirestoreLogLevel('debug');
+
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    currentUserId = user.uid;
+                    if (elements.myUserIdDisplay) {
+                        elements.myUserIdDisplay.textContent = `내 ID: ${currentUserId}`;
+                    }
+                    console.log("User is signed in:", currentUserId);
+                    showScreen('lobby-screen');
+                } else {
+                    console.log("No user signed in. Attempting login...");
+                    // Not logged in, try to log in
+                    try {
+                        if (initialAuthToken) {
+                            console.log("Signing in with custom token...");
+                            await signInWithCustomToken(auth, initialAuthToken);
+                        } else {
+                            console.log("Signing in anonymously...");
+                            await signInAnonymously(auth);
+                        }
+                    } catch (authError) {
+                        console.error("Auth Error:", authError);
+                        showMessage("로그인에 실패했습니다.", true);
+                    }
+                }
+            });
+
+        } catch (e) {
+            console.error("Firebase Init Error:", e.message);
+            showMessage("앱 초기화에 실패했습니다. 환경 변수를 확인하세요.", true);
+            if (elements.authStatus) {
+                elements.authStatus.textContent = "오류: Firebase 초기화 실패. API 키를 확인하세요.";
+            }
+            // Do not hide auth screen if init fails
+            // showScreen('auth-screen'); 
+        }
+    }
+
+    /**
+     * Creates a new game room in Firestore.
+     */
+    async function createRoom() {
+        if (!currentUserId || !db) {
+            showMessage("Firebase가 초기화되지 않았습니다.", true);
+            return;
+        }
+        elements.createRoomBtn.disabled = true;
+        const roomId = generateRoomCode();
+        const roomPath = `artifacts/${appId}/public/data/halli_galli_rooms/${roomId}`;
+        const roomRef = doc(db, roomPath);
+
+        try {
+            const newPlayer = {
+                id: currentUserId,
+                name: `플레이어 ${currentUserId.substring(0, 4)}`, // Use part of UID for name
+                deck: [],
+                openCard: null,
+                isReady: false
+            };
+            
+            await setDoc(roomRef, {
+                hostId: currentUserId,
+                players: [newPlayer],
+                status: "waiting", // waiting, playing, ended
+                currentTurnIndex: 0,
+                openCards: [null], // One for each player
+                bellHitBy: null,
+                lastAction: serverTimestamp()
+            });
+
+            currentRoomId = roomId;
+            subscribeToRoom(roomId); // No await needed, it's a listener
+
+        } catch (e) {
+            console.error("Error creating room:", e);
+            showMessage("방 만들기에 실패했습니다.", true);
+            elements.createRoomBtn.disabled = false;
+        }
+    }
+
+    /**
+     * Joins an existing game room using a room code.
+     */
+    async function joinRoom() {
+        const roomId = elements.roomCodeInput.value.toUpperCase().trim();
+        if (roomId.length !== 6) {
+            showMessage("6자리 방 코드를 입력하세요.", true);
+            return;
+        }
+        if (!currentUserId || !db) {
+            showMessage("Firebase가 초기화되지 않았습니다.", true);
+            return;
+        }
+
+        elements.joinRoomBtn.disabled = true;
+        const roomPath = `artifacts/${appId}/public/data/halli_galli_rooms/${roomId}`;
+        const roomRef = doc(db, roomPath);
+
+        console.log("Attempting to join room at path:", roomPath); // <-- 디버깅 로그 추가
+
+        try {
+            await runTransaction(db, async (transaction) => {
+                const roomDoc = await transaction.get(roomRef);
+                if (!roomDoc.exists()) {
+                    throw new Error("방을 찾을 수 없습니다.");
+                }
+
+                const roomData = roomDoc.data();
+                if (roomData.players.length >= 6) {
+                    throw new Error("방이 꽉 찼습니다.");
+                }
+                if (roomData.status !== 'waiting') {
+                    throw new Error("게임이 이미 시작되었습니다.");
+                }
+                if (roomData.players.some(p => p.id === currentUserId)) {
+                     // Already in room, just join
+                } else {
+                    const newPlayer = {
+                        id: currentUserId,
+                        name: `플레이어 ${currentUserId.substring(0, 4)}`,
+                        deck: [],
+                        openCard: null,
+                        isReady: false
+                    };
+                    const newPlayers = [...roomData.players, newPlayer];
+                    const newOpenCards = [...roomData.openCards, null];
+                    transaction.update(roomRef, { 
+                        players: newPlayers,
+                        openCards: newOpenCards
+                    });
+                }
+            });
+
+            currentRoomId = roomId;
+            subscribeToRoom(roomId); // No await needed
+
+        } catch (e) {
+            console.error("Error joining room:", e);
+            showMessage(e.message, true);
+            elements.joinRoomBtn.disabled = false;
+        }
+    }
+    
+    // --- AI Game Functions ---
+
+    /**
+     * Starts a new local game against AI players.
+     */
+    function startAIGame() {
+        isAIGame = true;
+        // Use a consistent ID for the human player in AI mode
+        // currentUserId is already set by Firebase auth, but we'll use humanPlayerId for logic
+        
+        const numAI = 3; // 1 Human + 3 AI
+        const numPlayers = numAI + 1;
+        let players = [];
+
+        // Add Human Player (always index 0)
+        players.push({
+            id: humanPlayerId,
+            name: '나',
+            deck: [],
+            openCard: null,
+            isReady: true,
+            isAI: false
+        });
+
+        // Add AI Players
+        for (let i = 0; i < numAI; i++) {
+            players.push({
+                id: `ai-${i}`,
+                name: `AI ${i + 1}`,
+                deck: [],
+                openCard: null,
+                isReady: true,
+                isAI: true,
+                aiSkill: 0.3 + Math.random() * 0.5 // Skill level 0.3 (bad) to 0.8 (good)
+            });
+        }
+
+        const deck = createShuffledDeck();
+        
+        // Deal cards
+        let playerIndex = 0;
+        for (const card of deck) {
+            players[playerIndex].deck.push(card);
+            playerIndex = (playerIndex + 1) % numPlayers;
+        }
+
+        const newOpenCards = new Array(numPlayers).fill(null);
+
+        // Set the local game state
+        localGameState = {
+            hostId: humanPlayerId,
+            players: players,
+            status: "playing",
+            currentTurnIndex: 0,
+            openCards: newOpenCards,
+            bellHitBy: null,
+            processingBellHit: false
+        };
+
+        console.log("Starting AI game with state:", localGameState);
+        updateGameUI(localGameState);
+        showScreen('game-screen');
+
+        if (aiGameLoopInterval) clearInterval(aiGameLoopInterval);
+        aiGameLoopInterval = setInterval(aiGameLoop, 750); // AI "thinks" every 750ms
+    }
+
+    /**
+     * The main loop for AI logic (checking bell and taking turns).
+     */
+    function aiGameLoop() {
+        if (!isAIGame || !localGameState || localGameState.status !== 'playing') {
+            if (aiGameLoopInterval) clearInterval(aiGameLoopInterval);
+            return;
+        }
+
+        // 1. AI Bell Check
+        if (!localGameState.bellHitBy) {
+            const isCorrect = checkHalliGalli(localGameState.openCards);
+            
+            for (const player of localGameState.players) {
+                // Check if AI is out of the game
+                const isAIOutOfGame = player.deck.length === 0 && !player.openCard;
+
+                if (player.isAI && !isAIOutOfGame && !localGameState.bellHitBy) { // <-- Added !isAIOutOfGame
+                    const chance = player.aiSkill;
+                    
+                    if (isCorrect && Math.random() < chance * 0.6) { // 60% of skill chance each interval
+                        // Correct hit!
+                        const reactionTime = (1.0 - chance) * 500 + 150; // 150ms (fast) to 650ms (slow)
+                        setTimeout(() => {
+                            // Check again if bell is still available
+                            if (isAIGame && localGameState && !localGameState.bellHitBy) {
+                                console.log(`AI ${player.name} hits (correct)`);
+                                handleAILocalHitBell(player.id);
+                            }
+                        }, reactionTime);
+
+                    } else if (!isCorrect && Math.random() < (1.0 - chance) * 0.05) { // 0-5% chance of wrong hit
+                        // Wrong hit!
+                        const reactionTime = (1.0 - chance) * 1000 + 500; // 500ms to 1500ms
+                         setTimeout(() => {
+                            if (isAIGame && localGameState && !localGameState.bellHitBy) {
+                                console.log(`AI ${player.name} hits (WRONG)`);
+                                handleAILocalHitBell(player.id);
+                            }
+                        }, reactionTime);
+                    }
+                }
+            }
+        }
+
+        // 2. AI Turn Check
+        const turnPlayer = localGameState.players[localGameState.currentTurnIndex];
+        if (turnPlayer.isAI && !localGameState.bellHitBy && !localGameState.processingBellHit) {
+            // It's this AI's turn to flip
+            console.log(`AI ${turnPlayer.name}'s turn to flip`);
+            // Flip logic (simplified, no need for async)
+            if (turnPlayer.deck.length === 0) {
+                // No cards to flip
+                if (!turnPlayer.openCard) {
+                    // AI is out, find next active player
+                    let nextPlayerIdx = (localGameState.currentTurnIndex + 1) % localGameState.players.length;
+                    let attempts = 0;
+                    while(localGameState.players[nextPlayerIdx].deck.length === 0 && localGameState.players[nextPlayerIdx].openCard === null) {
+                        nextPlayerIdx = (nextPlayerIdx + 1) % localGameState.players.length;
+                        if (attempts++ > localGameState.players.length) break; 
+                    }
+                    localGameState.currentTurnIndex = nextPlayerIdx;
+                } else {
+                    // Has open card, just pass turn
+                    localGameState.currentTurnIndex = (localGameState.currentTurnIndex + 1) % localGameState.players.length;
+                }
+            } else {
+                // AI has cards, flip one
+                const flippedCard = turnPlayer.deck.pop();
+                turnPlayer.openCard = flippedCard;
+                localGameState.openCards[localGameState.currentTurnIndex] = flippedCard;
+                localGameState.currentTurnIndex = (localGameState.currentTurnIndex + 1) % localGameState.players.length;
+            }
+            localGameState.bellHitBy = null; // Reset bell
+            updateGameUI(localGameState); // Re-render after AI flip
+        }
+    }
+
+    /**
+     * Stops the AI game and returns to the lobby.
+     */
+    function stopAIGame() {
+        if (aiGameLoopInterval) {
+            clearInterval(aiGameLoopInterval);
+            aiGameLoopInterval = null;
+        }
+        isAIGame = false;
+        localGameState = null;
+        // currentUserId remains the Firebase user
+        showScreen('lobby-screen');
+    }
+
+    /**
+     * Handles the human player flipping a card in AI mode.
+     */
+    function handleAILocalFlip() {
+        if (!localGameState || localGameState.status !== 'playing' || localGameState.processingBellHit) return;
+
+        const myPlayerIndex = 0; // Human is always 0 in AI mode
+        if (localGameState.currentTurnIndex !== myPlayerIndex) {
+            showMessage("내 턴이 아닙니다.", true);
+            return;
+        }
+
+        elements.flipCardBtn.disabled = true;
+        const myPlayer = localGameState.players[myPlayerIndex];
+        const numPlayers = localGameState.players.length;
+
+        if (myPlayer.deck.length === 0) {
+            // No cards to flip
+            if (!myPlayer.openCard) {
+                // Out of game, find next active player
+                let nextPlayerIdx = (localGameState.currentTurnIndex + 1) % numPlayers;
+                let attempts = 0;
+                while(localGameState.players[nextPlayerIdx].deck.length === 0 && localGameState.players[nextPlayerIdx].openCard === null) {
+                    nextPlayerIdx = (nextPlayerIdx + 1) % numPlayers;
+                    if (attempts++ > numPlayers) break; 
+                }
+                localGameState.currentTurnIndex = nextPlayerIdx;
+            } else {
+                // Pass turn
+                localGameState.currentTurnIndex = (localGameState.currentTurnIndex + 1) % numPlayers;
+            }
+        } else {
+            // Flip card
+            const flippedCard = myPlayer.deck.pop();
+            myPlayer.openCard = flippedCard;
+            localGameState.openCards[myPlayerIndex] = flippedCard;
+            localGameState.currentTurnIndex = (localGameState.currentTurnIndex + 1) % numPlayers;
+        }
+        
+        localGameState.bellHitBy = null; // Reset bell
+        updateGameUI(localGameState); // Re-render
+    }
+
+    /**
+     * Handles a bell hit (from human or AI) in AI mode.
+     */
+    function handleAILocalHitBell(hitterId) {
+        if (!localGameState || localGameState.status !== 'playing' || localGameState.bellHitBy || localGameState.processingBellHit) return;
+
+        // --- Check if player is eliminated ---
+        const hitter = localGameState.players.find(p => p.id === hitterId);
+        if (hitter && hitter.deck.length === 0 && !hitter.openCard) {
+            if (hitter.id === humanPlayerId) { // Only show message for human
+                showMessage("카드가 없어 종을 칠 수 없습니다.", true);
+            }
+            return; // Player is out, cannot hit bell
+        }
+        // --- End check ---
+
+        localGameState.bellHitBy = hitterId;
+        localGameState.processingBellHit = true; // Mark as processing
+        
+        // const hitter = localGameState.players.find(p => p.id === hitterId);
+        // showMessage(`${hitter.name}님이 종을 쳤습니다!`); // <-- Replaced by showBellResult in resolver
+        updateGameUI(localGameState); // Show who hit
+
+        setTimeout(resolveAILocalHitBell, 500); // Resolve after delay
+    }
+
+    /**
+     * Resolves the bell hit locally for AI mode.
+     */
+    function resolveAILocalHitBell() {
+        if (!isAIGame || !localGameState || !localGameState.bellHitBy) return;
+
+        const winnerId = localGameState.bellHitBy;
+        const winnerIndex = localGameState.players.findIndex(p => p.id === winnerId);
+
+        if (winnerIndex === -1) {
+            // Winner not found? Reset.
+            localGameState.bellHitBy = null;
+            localGameState.processingBellHit = false;
+            updateGameUI(localGameState);
+            return;
+        }
+
+        const isCorrect = checkHalliGalli(localGameState.openCards);
+        const newPlayers = localGameState.players; // Modify in place
+        let newOpenCards = localGameState.openCards;
+        const hitterName = newPlayers[winnerIndex].name;
+        let consequenceText = "";
+
+        if (isCorrect) {
+            // --- Correct Bell Hit ---
+            consequenceText = "테이블의 카드를 모두 가져옵니다!";
+            let collectedCards = [];
+            for (let i = 0; i < newOpenCards.length; i++) {
+                if (newOpenCards[i]) {
+                    collectedCards.push(newOpenCards[i]);
+                }
+                newPlayers[i].openCard = null;
+            }
+            newOpenCards.fill(null);
+            
+            collectedCards.sort(() => Math.random() - 0.5); // Shuffle
+            newPlayers[winnerIndex].deck = [...collectedCards, ...newPlayers[winnerIndex].deck];
+
+        } else {
+            // --- Incorrect Bell Hit ---
+            consequenceText = "다른 모든 플레이어에게 카드를 1장씩 줍니다.";
+            const otherPlayerIndices = newPlayers
+                .map((p, i) => i)
+                .filter(i => i !== winnerIndex && (newPlayers[i].deck.length > 0 || newPlayers[i].openCard !== null));
+
+            for (const otherIndex of otherPlayerIndices) {
+                if (newPlayers[winnerIndex].deck.length > 0) {
+                    const penaltyCard = newPlayers[winnerIndex].deck.pop();
+                    newPlayers[otherIndex].deck.unshift(penaltyCard);
+                }
+            }
+        }
+
+        // Show result modal
+        showBellResult(hitterName, isCorrect, consequenceText);
+
+        // Check for game over
+        const activePlayers = newPlayers.filter(p => (p.deck.length > 0 || p.openCard !== null));
+        
+        if (activePlayers.length <= 1) {
+            // --- Game Over ---
+            localGameState.status = "ended";
+            localGameState.winner = activePlayers.length === 1 ? activePlayers[0].name : "무승부";
+            
+            if (aiGameLoopInterval) clearInterval(aiGameLoopInterval);
+            aiGameLoopInterval = null;
+            
+            updateEndGameUI(localGameState);
+            showScreen('end-screen');
+
+        } else {
+            // --- Continue Game ---
+            localGameState.bellHitBy = null;
+            localGameState.processingBellHit = false;
+            updateGameUI(localGameState);
+        }
+    }
+
+
+    // --- Modified Original Functions ---
+
+    /**
+     * Toggles the "ready" status of the current player.
+     */
+    async function toggleReady() {
+        if (isAIGame) return; // Not used in AI mode
+        if (!currentRoomId || !localGameState || !db) return;
+        
+        const roomRef = doc(db, `artifacts/${appId}/public/data/halli_galli_rooms/${currentRoomId}`);
+        const myPlayerIndex = localGameState.players.findIndex(p => p.id === currentUserId);
+        if (myPlayerIndex === -1) return;
+
+        // Create a new array to trigger Firestore update
+        const newPlayers = localGameState.players.map((player, index) => {
+            if (index === myPlayerIndex) {
+                return { ...player, isReady: !player.isReady };
+            }
+            return player;
+        });
+
+        try {
+            await updateDoc(roomRef, { players: newPlayers });
+        } catch (e) {
+            console.error("Error updating ready status:", e);
+            showMessage("준비 상태 변경에 실패했습니다.", true);
+        }
+    }
+
+    /**
+     * Starts the game (host only). Deals cards and sets game state to "playing".
+     */
+    async function startGame() {
+        if (isAIGame) return; // Not used in AI mode
+        if (!currentRoomId || !localGameState || localGameState.hostId !== currentUserId || !db) {
+            showMessage("방장만 게임을 시작할 수 있습니다.", true);
+            return;
+        }
+
+        if (!localGameState.players.every(p => p.isReady)) {
+            showMessage("모든 플레이어가 준비되어야 합니다.", true);
+            return;
+        }
+        
+        if (localGameState.players.length < 2) {
+            showMessage("최소 2명 이상이어야 게임을 시작할 수 있습니다.", true);
+            return;
+        }
+
+        const deck = createShuffledDeck();
+        const numPlayers = localGameState.players.length;
+        
+        // Create a new players array with dealt cards
+        const newPlayers = localGameState.players.map(p => ({
+            ...p,
+            deck: [], // Clear decks
+            openCard: null
+        }));
+
+        // Deal cards
+        let playerIndex = 0;
+        for (const card of deck) {
+            newPlayers[playerIndex].deck.push(card);
+            playerIndex = (playerIndex + 1) % numPlayers;
+        }
+
+        // Reset open cards
+        const newOpenCards = new Array(numPlayers).fill(null);
+        
+        try {
+            const roomRef = doc(db, `artifacts/${appId}/public/data/halli_galli_rooms/${currentRoomId}`);
+            await updateDoc(roomRef, {
+                status: "playing",
+                players: newPlayers,
+                openCards: newOpenCards,
+                currentTurnIndex: 0,
+                bellHitBy: null,
+                lastAction: serverTimestamp()
+            });
+        } catch (e) {
+            console.error("Error starting game:", e);
+            showMessage("게임 시작에 실패했습니다.", true);
+        }
+    }
+
+    /**
+     * Flips a card from the current player's deck.
+     */
+    async function flipCard() {
+        if (isAIGame) {
+            handleAILocalFlip();
+            return;
+        }
+        
+        // --- Original Firebase Logic ---
+        if (!currentRoomId || !localGameState || !db) return;
+        
+        const myPlayerIndex = localGameState.players.findIndex(p => p.id === currentUserId);
+        if (myPlayerIndex === -1) return; // Not in game
+        
+        if (myPlayerIndex !== localGameState.currentTurnIndex) {
+            showMessage("내 턴이 아닙니다.", true);
+            return;
+        }
+        
+        elements.flipCardBtn.disabled = true; // Disable button immediately
+
+        const myPlayer = localGameState.players[myPlayerIndex];
+        const roomRef = doc(db, `artifacts/${appId}/public/data/halli_galli_rooms/${currentRoomId}`);
+        const nextTurnIndex = (localGameState.currentTurnIndex + 1) % localGameState.players.length;
+
+        try {
+            if (myPlayer.deck.length === 0) {
+                // No cards to flip, pass turn
+                // Check if I also have no open card, meaning I'm truly out
+                if (!myPlayer.openCard) {
+                    console.log(`Player ${currentUserId} is out of cards and passes turn.`);
+                    // We need to find the *next* player who still has cards
+                    let nextPlayerIdx = nextTurnIndex;
+                    let attempts = 0;
+                    while(localGameState.players[nextPlayerIdx].deck.length === 0 && localGameState.players[nextPlayerIdx].openCard === null) {
+                        nextPlayerIdx = (nextPlayerIdx + 1) % localGameState.players.length;
+                        attempts++;
+                        if (attempts > localGameState.players.length) {
+                             console.log("No players left with cards?");
+                             break; // Should be handled by game over logic
+                        }
+                    }
+                    await updateDoc(roomRef, { currentTurnIndex: nextPlayerIdx, lastAction: serverTimestamp() });
+                } else {
+                     // I have no deck, but still have an open card. Just pass the turn.
+                    await updateDoc(roomRef, { currentTurnIndex: nextTurnIndex, lastAction: serverTimestamp() });
+                }
+                return; // Re-enable handled by snapshot
+            }
+
+            // --- Player has cards, proceed to flip ---
+            // Need a deep copy to manipulate
+            const newPlayers = JSON.parse(JSON.stringify(localGameState.players));
+            const newOpenCards = JSON.parse(JSON.stringify(localGameState.openCards));
+
+            const flippedCard = newPlayers[myPlayerIndex].deck.pop();
+            newPlayers[myPlayerIndex].openCard = flippedCard;
+            newOpenCards[myPlayerIndex] = flippedCard;
+            
+            await updateDoc(roomRef, {
+                players: newPlayers,
+                openCards: newOpenCards,
+                currentTurnIndex: nextTurnIndex,
+                lastAction: serverTimestamp(),
+                bellHitBy: null // Reset bell on every flip
+            });
+
+        } catch (e) {
+            console.error("Error flipping card:", e);
+            showMessage("카드 뒤집기에 실패했습니다.", true);
+            elements.flipCardBtn.disabled = false; // Re-enable on error
+        }
+    }
+
+    /**
+     * Attempts to hit the bell. Uses a transaction to ensure only one player hits it.
+     */
+    async function hitBell() {
+        if (isAIGame) {
+            handleAILocalHitBell(humanPlayerId);
+            return;
+        }
+        
+        // --- Original Firebase Logic ---
+        if (!currentRoomId || !localGameState || localGameState.status !== 'playing' || !db) return;
+
+        // --- Check if player is eliminated ---
+        const myPlayer = localGameState.players.find(p => p.id === currentUserId);
+        if (myPlayer && myPlayer.deck.length === 0 && !myPlayer.openCard) {
+            showMessage("카드가 없어 종을 칠 수 없습니다.", true);
+            return; // Player is out, cannot hit bell
+        }
+        // --- End check ---
+        
+        // Optimistic UI update
+        elements.bellBtn.disabled = true; 
+        
+        const roomRef = doc(db, `artifacts/${appId}/public/data/halli_galli_rooms/${currentRoomId}`);
+        try {
+            await runTransaction(db, async (transaction) => {
+                const roomDoc = await transaction.get(roomRef); // Transaction get
+                if (!roomDoc.exists()) throw new Error("Room not found");
+                
+                const roomData = roomDoc.data();
+                // Only allow bell hit if it's null
+                if (roomData.bellHitBy === null) {
+                    transaction.update(roomRef, { 
+                        bellHitBy: currentUserId,
+                        lastAction: serverTimestamp() 
+                    });
+                }
+            });
+            // Bell hit resolution will be handled by the onSnapshot listener (triggered by the host)
+        } catch (e) {
+            console.error("Error hitting bell:", e);
+            showMessage("종 누르기 실패.", true);
+            elements.bellBtn.disabled = (localGameState && localGameState.bellHitBy !== null); // Re-enable only if bell is still available
+        }
+    }
+
+    /**
+     * (Host Only) Resolves the bell hit, checking for correctness and distributing cards.
+     */
+    async function resolveBellHit(gameState) {
+        if (isAIGame) return; // AI mode has its own resolver
+        if (!db || gameState.hostId !== currentUserId || !gameState.bellHitBy) return;
+
+        // Prevent double resolution
+        if (gameState.processingBellHit) {
+            console.log("Bell hit resolution already in progress.");
+            return;
+        }
+
+        const roomRef = doc(db, `artifacts/${appId}/public/data/halli_galli_rooms/${currentRoomId}`);
+        
+        // Mark as processing
+        await updateDoc(roomRef, { processingBellHit: true });
+
+        const winnerId = gameState.bellHitBy;
+        const winnerIndex = gameState.players.findIndex(p => p.id === winnerId);
+        
+        if (winnerIndex === -1) {
+            // Winner left? Just reset.
+            await updateDoc(roomRef, { bellHitBy: null, processingBellHit: false, lastAction: serverTimestamp() });
+            return;
+        }
+
+        const isCorrect = checkHalliGalli(gameState.openCards);
+        const newPlayers = JSON.parse(JSON.stringify(gameState.players)); // Deep copy
+        let newOpenCards = JSON.parse(JSON.stringify(gameState.openCards));
+        
+        if (isCorrect) {
+            // --- Correct Bell Hit ---
+            console.log(`Player ${winnerId} hit correctly.`);
+            // Collect all open cards
+            let collectedCards = [];
+            for (let i = 0; i < newOpenCards.length; i++) {
+                if (newOpenCards[i]) {
+                    collectedCards.push(newOpenCards[i]);
+                }
+                newPlayers[i].openCard = null;
+            }
+            newOpenCards = new Array(newPlayers.length).fill(null);
+            
+            // Add to winner's deck (shuffled)
+            collectedCards.sort(() => Math.random() - 0.5); // Shuffle collected cards
+            newPlayers[winnerIndex].deck = [...collectedCards, ...newPlayers[winnerIndex].deck];
+
+        } else {
+            // --- Incorrect Bell Hit ---
+            console.log(`Player ${winnerId} hit incorrectly.`);
+            // Give one card to each other player
+            const otherPlayerIndices = newPlayers
+                .map((p, i) => i)
+                .filter(i => i !== winnerIndex && (newPlayers[i].deck.length > 0 || newPlayers[i].openCard !== null)); // Only give to active players
+
+            for (const otherIndex of otherPlayerIndices) {
+                if (newPlayers[winnerIndex].deck.length > 0) {
+                    const penaltyCard = newPlayers[winnerIndex].deck.pop();
+                    newPlayers[otherIndex].deck.unshift(penaltyCard); // Add to bottom of deck
+                }
+            }
+        }
+        
+        // Check for game over
+        const activePlayers = newPlayers.filter(p => (p.deck.length > 0 || p.openCard !== null));
+        
+        if (activePlayers.length <= 1) {
+            // --- Game Over ---
+            console.log("Game over.");
+            await updateDoc(roomRef, {
+                status: "ended",
+                winner: activePlayers.length === 1 ? activePlayers[0].name : "무승부",
+                players: newPlayers, // Save final state
+                processingBellHit: false,
+                lastAction: serverTimestamp()
+            });
+        } else {
+            // --- Continue Game ---
+            // Reset bell and update state
+            await updateDoc(roomRef, {
+                players: newPlayers,
+                openCards: newOpenCards,
+                bellHitBy: null,
+                processingBellHit: false,
+                lastAction: serverTimestamp()
+            });
+        }
+    }
+
+    /**
+     * Leaves the current room, deleting it if the host leaves.
+     */
+    async function leaveRoom() {
+        // This function is now only for Firebase rooms
+        if (isAIGame || !currentRoomId || !db) return;
+
+        const roomId = currentRoomId; // Store before resetting
+        const gameState = localGameState; // Store before resetting
+        
+        // Stop listening to room updates
+        if (roomUnsubscribe) {
+            roomUnsubscribe();
+            roomUnsubscribe = null;
+        }
+
+        // Reset local state immediately
+        currentRoomId = null;
+        localGameState = null;
+        showScreen('lobby-screen');
+
+        const roomRef = doc(db, `artifacts/${appId}/public/data/halli_galli_rooms/${roomId}`);
+        
+        try {
+            if (gameState && gameState.hostId === currentUserId) {
+                // Host leaves, delete the room
+                console.log("Host leaving, deleting room...");
+                await deleteDoc(roomRef);
+            } else if (gameState) {
+                // Player leaves, remove from players list
+                console.log("Player leaving, updating room...");
+                const playerIndex = gameState.players.findIndex(p => p.id === currentUserId);
+                if (playerIndex > -1) {
+                    const newPlayers = gameState.players.filter(p => p.id !== currentUserId);
+                    const newOpenCards = gameState.openCards.filter((_, i) => i !== playerIndex);
+                    
+                    // If the leaving player was on turn, pass the turn
+                    let newTurnIndex = gameState.currentTurnIndex;
+                    if (newPlayers.length > 0) {
+                        if (gameState.currentTurnIndex === playerIndex) {
+                            newTurnIndex = (gameState.currentTurnIndex) % newPlayers.length;
+                        } else if (gameState.currentTurnIndex > playerIndex) {
+                            newTurnIndex--; // Adjust index
+                        }
+                    } else {
+                        newTurnIndex = 0;
+                    }
+
+                    await updateDoc(roomRef, { 
+                        players: newPlayers,
+                        openCards: newOpenCards,
+                        currentTurnIndex: newTurnIndex
+                    });
+                }
+            }
+        } catch (e) {
+            // Ignore errors on leave, especially "document does not exist"
+            console.warn("Error leaving room (might be benign):", e);
+        }
+    }
+    
+    /**
+     * Generic "leave game" function called by buttons
+     */
+    function leaveGame() {
+        if (isAIGame) {
+            stopAIGame();
+        } else {
+            leaveRoom(); // Call the Firebase leave function
+        }
+    }
+
+
+    // --- UI Update Functions ---
+
+    /**
+     * Subscribes to real-time updates for the current room.
+     * This function handles all state changes and UI updates.
+     * @param {string} roomId - The ID of the room to listen to.
+     */
+    function subscribeToRoom(roomId) {
+        if (roomUnsubscribe) {
+            roomUnsubscribe(); // Unsubscribe from previous room if any
+        }
+        
+        const roomPath = `artifacts/${appId}/public/data/halli_galli_rooms/${roomId}`;
+        roomUnsubscribe = onSnapshot(doc(db, roomPath), (doc) => {
+            if (!doc.exists()) {
+                // Room was deleted (e.g., host left)
+                showMessage("방이 삭제되었습니다.", true);
+                // Ensure we are back in the lobby
+                if (currentRoomId) { // Only run if we didn't initiate the leave
+                    // leaveRoom(); // leaveGame() is now the main exit
+                    currentRoomId = null;
+                    localGameState = null;
+                    showScreen('lobby-screen');
+                }
+                return;
+            }
+
+            const newGameState = doc.data();
+            
+            // --- Check for Bell Hit Resolution (Client-side) ---
+            // Check if bell was hit in the *previous* state, and is now resolved in the *new* state.
+            if (localGameState && localGameState.bellHitBy && !newGameState.bellHitBy && !isAIGame && newGameState.status === 'playing') {
+                const hitterId = localGameState.bellHitBy;
+                const oldHitter = localGameState.players.find(p => p.id === hitterId);
+                
+                if (oldHitter) {
+                    const hitterName = oldHitter.name;
+                    const oldHitterDeckSize = oldHitter.deck.length;
+                    
+                    const newHitter = newGameState.players.find(p => p.id === hitterId);
+                    const newHitterDeckSize = newHitter ? newHitter.deck.length : 0;
+                    
+                    // Simple check: did deck size increase?
+                    const isCorrect = newHitterDeckSize > oldHitterDeckSize; 
+                    let consequenceText = "";
+                    if (isCorrect) {
+                        consequenceText = "테이블의 카드를 모두 가져옵니다!";
+                    } else {
+                        consequenceText = "다른 모든 플레이어에게 카드를 1장씩 줍니다.";
+                    }
+                    
+                    showBellResult(hitterName, isCorrect, consequenceText);
+                }
+            }
+            
+            localGameState = newGameState; // Update local state *after* comparison
+            
+            // Update UI based on game status
+            switch (newGameState.status) {
+                case "waiting":
+                    updateWaitingRoomUI(newGameState);
+                    showScreen('waiting-room-screen');
+                    break;
+                case "playing":
+                    updateGameUI(newGameState);
+                    showScreen('game-screen');
+                    
+                    // Host resolves bell hits
+                    if (newGameState.hostId === currentUserId && newGameState.bellHitBy && !newGameState.processingBellHit) {
+                        // Add a small delay to let players see who hit the bell
+                        setTimeout(() => resolveBellHit(localGameState), 500); // Use localGameState copy
+                    }
+                    break;
+                case "ended":
+                    updateEndGameUI(newGameState);
+                    showScreen('end-screen');
+                    break;
+            }
+        });
+    }
+
+    /**
+     * Updates the UI for the "waiting" screen.
+     * @param {Object} gameState - The current game state from Firestore.
+     */
+    function updateWaitingRoomUI(gameState) {
+        elements.roomCodeDisplay.textContent = `방 코드: ${currentRoomId}`;
+        
+        const playerList = elements.playerList;
+        playerList.innerHTML = '';
+        let allReady = true;
+        
+        gameState.players.forEach(player => {
+            const isHost = player.id === gameState.hostId;
+            const isMe = player.id === currentUserId;
+            if (!player.isReady) allReady = false;
+
+            const playerEl = document.createElement('div');
+            playerEl.className = 'flex items-center justify-between p-2 bg-white rounded shadow';
+            playerEl.innerHTML = `
+                <span class="${isMe ? 'font-bold' : ''} truncate">
+                    ${player.name} ${isHost ? '👑' : ''}
+                </span>
+                <span class="${player.isReady ? 'text-green-500' : 'text-gray-400'} font-semibold">
+                    ${player.isReady ? '준비 완료' : '대기 중'}
+                </span>
+            `;
+            playerList.appendChild(playerEl);
+        });
+
+        // Show/hide start button for host
+        if (gameState.hostId === currentUserId) {
+            elements.startGameBtn.classList.remove('hidden');
+            elements.startGameBtn.disabled = !allReady || gameState.players.length < 2;
+        } else {
+            elements.startGameBtn.classList.add('hidden');
+        }
+    }
+
+    /**
+     * Updates the UI for the "playing" screen.
+     * @param {Object} gameState - The current game state from Firestore.
+     */
+    function updateGameUI(gameState) {
+        if (!elements.gameBoard) {
+            console.error("Game board element not found!");
+            return;
+        }
+
+        const numPlayers = gameState.players.length;
+        const myPlayerIndex = gameState.players.findIndex(p => {
+            return isAIGame ? p.id === humanPlayerId : p.id === currentUserId;
+        });
+        
+        if (myPlayerIndex === -1) {
+            // Not in game (spectator?), go to lobby
+            console.warn("Player not found in game state, leaving.");
+            leaveGame(); // Use generic leave
+            return;
+        }
+
+        const gameBoard = elements.gameBoard;
+        gameBoard.innerHTML = ''; // Clear board
+        
+        // Define layout positions based on player count
+        const positionLayouts = {
+            2: [
+                'absolute bottom-4 left-1/2 -translate-x-1/2 z-20', // Me
+                'absolute top-4 left-1/2 -translate-x-1/2 z-10'      // Opponent 1
+            ],
+            3: [
+                'absolute bottom-4 left-1/2 -translate-x-1/2 z-20', // Me
+                'absolute top-4 left-1/3 -translate-x-1/2 z-10',      // Opponent 1
+                'absolute top-4 left-2/3 -translate-x-1/2 z-10'     // Opponent 2
+            ],
+            4: [
+                'absolute bottom-4 left-1/2 -translate-x-1/2 z-20', // Me
+                'absolute left-4 top-1/2 -translate-y-1/2 z-10',     // Opponent 1
+                'absolute top-4 left-1/2 -translate-x-1/2 z-10',     // Opponent 2
+                'absolute right-4 top-1/2 -translate-y-1/2 z-10'    // Opponent 3
+            ],
+            5: [
+                'absolute bottom-4 left-1/2 -translate-x-1/2 z-20', // Me
+                'absolute left-4 top-1/2 -translate-y-1/2 z-10',     // Opponent 1
+                'absolute top-4 left-1/4 -translate-x-1/2 z-10',     // Opponent 2
+                'absolute top-4 right-1/4 -translate-x-1/2 z-10',    // Opponent 3
+                'absolute right-4 top-1/2 -translate-y-1/2 z-10'    // Opponent 4
+            ],
+            6: [
+                'absolute bottom-4 left-1/2 -translate-x-1/2 z-20', // Me
+                'absolute left-4 top-3/5 -translate-y-1/2 z-10',     // Opponent 1
+                'absolute left-4 top-2/5 -translate-y-1/2 z-10',     // Opponent 2
+                'absolute top-4 left-1/2 -translate-x-1/2 z-10',     // Opponent 3
+                'absolute right-4 top-2/5 -translate-y-1/2 z-10',    // Opponent 4
+                'absolute right-4 top-3/5 -translate-y-1/2 z-10'    // Opponent 5
+            ]
+        };
+
+        const positions = positionLayouts[numPlayers] || positionLayouts[4]; // Default to 4
+        
+        for (let i = 0; i < numPlayers; i++) {
+            const playerIndex = (myPlayerIndex + i) % numPlayers;
+            const player = gameState.players[playerIndex];
+            const openCard = gameState.openCards[playerIndex];
+            const isMyTurn = gameState.currentTurnIndex === playerIndex;
+            const isOutOfGame = player.deck.length === 0 && !openCard;
+            
+            const playerZone = document.createElement('div');
+            playerZone.className = positions[i] + " w-max"; // Apply position and base width
+            
+            let contentHtml = '';
+            
+            if (i === 0) { // ME
+                contentHtml = `
+                <div class="flex flex-col items-center transition-transform duration-300 ${isMyTurn ? 'scale-105' : ''} ${isOutOfGame ? 'opacity-30' : ''}">
+                    <div class="text-center font-bold text-base md:text-lg text-white mb-2 p-1 bg-black/20 rounded" title="${player.name}">${player.name}</div>
+                    <div class="flex items-center space-x-2 md:space-x-4">
+                        <!-- My Deck -->
+                        <div class="w-20 h-28 md:w-24 md:h-36 bg-blue-600 rounded-lg shadow-xl flex flex-col items-center justify-center text-white font-bold text-xl md:text-2xl relative">
+                            <div class="absolute w-[90%] h-[90%] rounded bg-blue-800 border-2 border-blue-400"></div>
+                            <span class="relative z-10 text-3xl">${player.deck.length}</span>
+                        </div>
+                        <!-- My Open Pile -->
+                        <div class="w-20 h-28 md:w-24 md:h-36 bg-white rounded-lg shadow-inner border-2 border-gray-300 p-1">
+                            ${renderCardContent(openCard)}
+                        </div>
+                    </div>
+                </div>
+                `;
+            } else { // OPPONENTS
+                contentHtml = `
+                <div class="flex flex-col items-center p-2 rounded-lg shadow-lg ${isMyTurn ? 'bg-blue-200 ring-4 ring-blue-500' : 'bg-gray-100'} ${isOutOfGame ? 'opacity-30' : ''}">
+                    <div class="text-center font-bold text-sm truncate mb-1" title="${player.name}">${player.name}</div>
+                    <div class="flex items-center space-x-1 md:space-x-2">
+                        <!-- Opponent Deck -->
+                        <div class="w-14 h-20 md:w-16 md:h-24 bg-blue-600 rounded-md shadow-md flex items-center justify-center text-white font-bold text-base md:text-xl relative">
+                            <div class="absolute w-[85%] h-[85%] rounded bg-blue-800 border-2 border-blue-400"></div>
+                            <span class="relative z-10">${player.deck.length}</span>
+                        </div>
+                        <!-- Opponent Open Pile -->
+                        <div class="w-14 h-20 md:w-16 md:h-24 bg-white rounded-md shadow-inner border border-gray-300 p-0.5">
+                            ${renderCardContent(openCard)}
+                        </div>
+                    </div>
+                </div>
+                `;
+            }
+            playerZone.innerHTML = contentHtml;
+            gameBoard.appendChild(playerZone);
+        }
+
+        // --- Update my controls ---
+        const amIOnTurn = gameState.currentTurnIndex === myPlayerIndex;
+        const iAmOutOfCards = gameState.players[myPlayerIndex].deck.length === 0;
+        elements.flipCardBtn.disabled = !amIOnTurn || gameState.bellHitBy !== null || (localGameState && localGameState.processingBellHit);
+        elements.flipCardBtn.classList.toggle('opacity-50', elements.flipCardBtn.disabled);
+        
+        // --- Update Bell ---
+        elements.bellBtn.disabled = !!gameState.bellHitBy || (localGameState && localGameState.processingBellHit);
+        elements.bellBtn.classList.toggle('opacity-50', elements.bellBtn.disabled);
+        if (gameState.bellHitBy) {
+            const hitter = gameState.players.find(p => p.id === gameState.bellHitBy);
+            elements.bellBtn.querySelector('span').textContent = `${hitter ? hitter.name.substring(0,6) : ''}...`;
+        } else {
+            elements.bellBtn.querySelector('span').textContent = '종!';
+        }
+    }
+
+    /**
+     * Updates the UI for the "ended" screen.
+     * @param {Object} gameState - The final game state.
+     */
+    function updateEndGameUI(gameState) {
+        elements.winnerText.textContent = `최종 승자: ${gameState.winner || '알 수 없음'}!`;
+         
+         // --- New Ranking Logic ---
+         if (elements.rankingList && gameState.players) {
+            // Sort players by deck size (descending). openCard should be null at end.
+            const sortedPlayers = [...gameState.players].sort((a, b) => b.deck.length - a.deck.length);
+            
+            elements.rankingList.innerHTML = ''; // Clear previous list
+            
+            sortedPlayers.forEach((player, index) => {
+                const rank = index + 1;
+                let medal = '';
+                if (rank === 1) medal = '🥇';
+                else if (rank === 2) medal = '🥈';
+                else if (rank === 3) medal = '🥉';
+
+                const playerEl = document.createElement('div');
+                playerEl.className = 'flex items-center justify-between p-2 bg-white rounded shadow-sm';
+                playerEl.innerHTML = `
+                    <span class="font-bold text-lg w-10 text-left">${rank}${medal}</span>
+                    <span class="truncate flex-1 text-left px-2">${player.name}</span>
+                    <span class="text-gray-600 font-semibold w-20 text-right">${player.deck.length} 장</span>
+                `;
+                elements.rankingList.appendChild(playerEl);
+            });
+         }
+         // --- End New Ranking Logic ---
+
+         if (isAIGame) {
+            elements.playAgainBtn.classList.remove('hidden');
+         } else if (gameState.hostId === currentUserId) {
+            elements.playAgainBtn.classList.remove('hidden');
+        } else {
+            elements.playAgainBtn.classList.add('hidden');
+        }
+    }
+
+    /**
+     * Resets the game to the waiting room (host only).
+     */
+    async function playAgain() {
+        if (isAIGame) {
+            if (aiGameLoopInterval) clearInterval(aiGameLoopInterval);
+            aiGameLoopInterval = null;
+            startAIGame(); // Simply restart the AI game
+            return;
+        }
+
+        // --- Original Firebase Logic ---
+        if (!currentRoomId || !localGameState || localGameState.hostId !== currentUserId || !db) {
+            return;
+        }
+        
+        const roomRef = doc(db, `artifacts/${appId}/public/data/halli_galli_rooms/${currentRoomId}`);
+        try {
+            // Reset players, keep names
+            const newPlayers = localGameState.players.map(p => ({
+                id: p.id,
+                name: p.name,
+                deck: [],
+                openCard: null,
+                isReady: false
+            }));
+            
+            await updateDoc(roomRef, {
+                status: "waiting",
+                players: newPlayers,
+                currentTurnIndex: 0,
+                openCards: new Array(newPlayers.length).fill(null),
+                bellHitBy: null,
+                winner: null,
+                processingBellHit: false,
+                lastAction: serverTimestamp()
+            });
+        } catch (e) {
+            console.error("Error playing again:", e);
+            showMessage("다시 시작에 실패했습니다.", true);
+        }
+    }
+
+
+    // --- DOMContentLoaded ---
+    window.addEventListener('DOMContentLoaded', () => {
+        // Cache screens
+        screens['auth-screen'] = document.getElementById('auth-screen');
+        screens['lobby-screen'] = document.getElementById('lobby-screen');
+        screens['waiting-room-screen'] = document.getElementById('waiting-room-screen');
+        screens['game-screen'] = document.getElementById('game-screen');
+        screens['end-screen'] = document.getElementById('end-screen');
+        
+        // Cache elements
+        elements.authStatus = document.getElementById('auth-status');
+        elements.myUserIdDisplay = document.getElementById('my-user-id');
+        elements.createRoomBtn = document.getElementById('create-room-btn');
+        elements.joinRoomBtn = document.getElementById('join-room-btn');
+        elements.roomCodeInput = document.getElementById('room-code-input');
+        
+        // AI Button
+        elements.playAiBtn = document.getElementById('play-ai-btn');
+        
+        elements.roomCodeDisplay = document.getElementById('room-code-display');
+        elements.playerList = document.getElementById('player-list');
+        elements.toggleReadyBtn = document.getElementById('toggle-ready-btn');
+        elements.startGameBtn = document.getElementById('start-game-btn');
+        elements.leaveRoomBtn = document.getElementById('leave-room-btn');
+        elements.gameBoard = document.getElementById('game-board');
+        elements.bellBtn = document.getElementById('bell-btn');
+        elements.flipCardBtn = document.getElementById('flip-card-btn');
+        elements.leaveGameBtn = document.getElementById('leave-game-btn');
+        elements.winnerText = document.getElementById('winner-text');
+        elements.rankingList = document.getElementById('ranking-list'); // <-- Add this
+        elements.playAgainBtn = document.getElementById('play-again-btn');
+        elements.backToLobbyBtn = document.getElementById('back-to-lobby-btn');
+        elements.messageBox = document.getElementById('message-box');
+        
+        // Bell Result Modal Elements
+        elements.bellResultModal = document.getElementById('bell-result-modal');
+        elements.bellResultContent = document.getElementById('bell-result-content');
+        elements.bellResultTitle = document.getElementById('bell-result-title');
+        elements.bellResultHitter = document.getElementById('bell-result-hitter');
+        elements.bellResultConsequence = document.getElementById('bell-result-consequence');
+
+        // Add event listeners
+        elements.createRoomBtn.addEventListener('click', createRoom);
+        elements.joinRoomBtn.addEventListener('click', joinRoom);
+        
+        // AI Button Listener
+        elements.playAiBtn.addEventListener('click', startAIGame);
+        
+        elements.toggleReadyBtn.addEventListener('click', toggleReady);
+        elements.startGameBtn.addEventListener('click', startGame);
+        elements.leaveRoomBtn.addEventListener('click', leaveGame); // Use generic leave
+        elements.flipCardBtn.addEventListener('click', flipCard);
+        elements.bellBtn.addEventListener('click', hitBell);
+        elements.leaveGameBtn.addEventListener('click', leaveGame); // Use generic leave
+        elements.playAgainBtn.addEventListener('click', playAgain);
+        elements.backToLobbyBtn.addEventListener('click', leaveGame); // Use generic leave
+
+        // Initialize Firebase
+        initFirebase();
+    });
+</script>
+
+<style>
+    /* Simple bell hover effect */
+    #bell-btn:not(:disabled):hover {
+        transform: scale(1.05) translate(-50%, -50%);
+    }
+    #bell-btn:not(:disabled):active {
+        transform: scale(0.95) translate(-50%, -50%);
+        box-shadow: inset 0 4px 8px rgba(0,0,0,0.2);
+    }
+    #bell-btn {
+        /* Base transform */
+        transform: translate(-50%, -50%);
+        transition: transform 0.1s ease-in-out, box-shadow 0.1s ease-in-out;
+    }
+    
+    /* Ensure player zones are sized properly */
+    #game-board > div {
+        box-sizing: border-box;
+    }
+    
+    /* Center SVGs in open card */
+    .open-card > div {
+        place-items: center;
+        width: 100%;
+        height: 100%;
+    }
+    
+    /* Responsive font and size for bell */
+    @media (max-width: 640px) {
+        .container {
+            padding: 0.5rem;
+        }
+        
+        main {
+            padding: 1rem;
+        }
+    }
+</style>
+</head>
+<body class="bg-gray-200 font-sans antialiased" style="font-family: 'Inter', sans-serif;">
+<!-- Main Container -->
+<div class="container mx-auto p-4 max-w-4xl min-h-screen flex flex-col items-center justify-center overflow-hidden">
+
+    <!-- Header -->
+    <header class="w-full text-center mb-4 flex-shrink-0">
+        <h1 class="text-3xl md:text-4xl font-bold text-yellow-600" style="text-shadow: 1px 1px 2px rgba(0,0,0,0.2);">
+            🔔 땡! 할리갈리
+        </h1>
+        <p id="my-user-id" class="text-xs text-gray-500 mt-1 truncate">ID: 로딩 중...</p>
+    </header>
+
+    <!-- Message Box -->
+    <div id="message-box" class="hidden fixed top-5 left-1/2 -translate-x-1/2 w-auto max-w-sm p-4 rounded-lg text-white shadow-lg z-50 transition-opacity duration-500 opacity-0">
+        <!-- Message content here -->
+    </div>
+
+    <!-- === Auth Screen === -->
+    <main id="auth-screen" class="w-full max-w-md p-8 bg-white rounded-lg shadow-xl text-center">
+        <h2 class="text-xl font-semibold">연결 중...</h2>
+        <p id="auth-status" class="text-gray-600 mt-2">Firebase에 로그인하고 있습니다.</p>
+        <div class="mt-4 w-16 h-16 border-4 border-blue-500 border-t-transparent rounded-full animate-spin mx-auto"></div>
+    </main>
+
+    <!-- === Lobby Screen === -->
+    <main id="lobby-screen" class="hidden w-full max-w-md p-8 bg-white rounded-lg shadow-xl text-center">
+        <h2 class="text-2xl font-semibold mb-6">로비</h2>
+        
+        <button id="play-ai-btn" class="w-full py-3 px-4 bg-purple-500 text-white font-bold rounded-lg shadow-md hover:bg-purple-600 transition duration-200 mb-4 text-lg">
+            혼자하기 (AI 대전)
+        </button>
+        
+        <!-- Divider -->
+        <div class="relative my-4">
+            <div class="absolute inset-0 flex items-center" aria-hidden="true">
+                <div class="w-full border-t border-gray-300"></div>
+            </div>
+            <div class="relative flex justify-center">
+                <span class="px-2 bg-white text-sm text-gray-500">또는</span>
+            </div>
+        </div>
+
+        <button id="create-room-btn" class="w-full py-3 px-4 bg-green-500 text-white font-bold rounded-lg shadow-md hover:bg-green-600 transition duration-200 mb-4 text-lg">
+            방 만들기 (멀티플레이)
+        </button>
+        
+        <div class="border-t pt-4">
+            <input type="text" id="room-code-input" placeholder="방 코드 6자리 입력" maxlength="6" class="w-full p-3 border rounded-lg text-center uppercase tracking-widest shadow-inner text-lg">
+            <button id="join-room-btn" class="w-full py-3 px-4 bg-blue-500 text-white font-bold rounded-lg shadow-md hover:bg-blue-600 transition duration-200 mt-2 text-lg">
+                참가하기
+            </button>
+        </div>
+    </main>
+
+    <!-- === Waiting Room Screen === -->
+    <main id="waiting-room-screen" class="hidden w-full max-w-md p-6 md:p-8 bg-white rounded-lg shadow-xl">
+        <h2 class="text-2xl font-semibold text-center mb-4">대기실</h2>
+        <div id="room-code-display" class="text-center text-2xl md:text-3xl font-bold text-blue-600 bg-gray-100 p-3 rounded-lg mb-4 tracking-widest">
+            방 코드: ...
+        </div>
+
+        <h3 class="font-semibold mb-2">플레이어 목록</h3>
+        <div id="player-list" class="space-y-2 mb-6 min-h-[100px] bg-gray-50 p-3 rounded max-h-48 overflow-y-auto">
+            <!-- Player list generated by JS -->
+        </div>
+
+        <div class="flex flex-col space-y-2">
+            <button id="toggle-ready-btn" class="w-full py-3 px-4 bg-yellow-500 text-white font-bold rounded-lg shadow-md hover:bg-yellow-600 transition duration-200 text-lg">
+                준비 / 준비 취소
+            </button>
+            <button id="start-game-btn" class="hidden w-full py-3 px-4 bg-green-500 text-white font-bold rounded-lg shadow-md hover:bg-green-600 transition duration-200 disabled:opacity-50 disabled:cursor-not-allowed text-lg">
+                게임 시작
+            </button>
+            <button id="leave-room-btn" class="w-full py-2 px-4 bg-gray-400 text-white font-semibold rounded-lg shadow-md hover:bg-gray-500 transition duration-200 mt-4">
+                방 나가기
+            </button>
+        </div>
+    </main>
+
+    <!-- === Game Screen === -->
+    <main id="game-screen" class="hidden w-full h-[80vh] max-w-4xl p-2 md:p-4 bg-green-800 rounded-lg shadow-xl relative" style="background-color: #056336; border: 10px solid #8B4513; border-radius: 20px;">
+        
+        <!-- Game Board (Players) -->
+        <div id="game-board" class="w-full h-full relative overflow-hidden">
+            <!-- Player zones generated by JS -->
+        </div>
+
+        <!-- Central Bell -->
+        <button id="bell-btn" class="absolute left-1/2 top-1/2 w-24 h-24 md:w-32 md:h-32 bg-yellow-400 rounded-full shadow-xl border-4 border-yellow-600 flex items-center justify-center z-20 disabled:opacity-70 disabled:cursor-not-allowed" style="box-shadow: 0 8px 15px rgba(0,0,0,0.3);">
+            <span class="text-xl md:text-3xl font-bold text-yellow-800 truncate px-2">종!</span>
+        </button>
+
+        <!-- My Controls -->
+        <div class="absolute bottom-2 md:bottom-4 left-1/2 -translate-x-1/2 flex space-x-2 md:space-x-4 z-30">
+            <button id="flip-card-btn" class="py-2 px-4 md:py-3 md:px-6 bg-blue-500 text-white font-bold rounded-lg shadow-md hover:bg-blue-600 transition duration-200 disabled:opacity-50 disabled:cursor-not-allowed">
+                카드 뒤집기
+            </button>
+            <button id="leave-game-btn" class="py-2 px-4 md:py-3 md:px-6 bg-red-500 text-white font-bold rounded-lg shadow-md hover:bg-red-600 transition duration-200">
+                나가기
+            </button>
+        </div>
+    </main>
+
+    <!-- === End Screen === -->
+    <main id="end-screen" class="hidden w-full max-w-md p-8 bg-white rounded-lg shadow-xl text-center">
+        <h2 class="text-3xl font-bold mb-6">게임 종료!</h2>
+        <p id="winner-text" class="text-xl text-blue-600 font-semibold mb-4">
+            최종 승자: ...!
+        </p>
+
+        <!-- New Ranking List Container -->
+        <h3 class="font-semibold text-left mb-2">🏆 최종 순위</h3>
+        <div id="ranking-list" class="space-y-2 mb-6 min-h-[100px] bg-gray-50 p-3 rounded max-h-48 overflow-y-auto">
+            <!-- Rankings will be populated by JS -->
+        </div>
+
+        <div class="flex flex-col space-y-2">
+            <button id="play-again-btn" class="hidden w-full py-3 px-4 bg-green-500 text-white font-bold rounded-lg shadow-md hover:bg-green-600 transition duration-200 text-lg">
+                다시 하기
+            </button>
+            <button id="back-to-lobby-btn" class="w-full py-2 px-4 bg-gray-400 text-white font-semibold rounded-lg shadow-md hover:bg-gray-500 transition duration-200 mt-2">
+                로비로 돌아가기
+            </button>
+        </div>
+    </main>
+
+    <!-- === Bell Result Modal === -->
+    <div id="bell-result-modal" class="hidden fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+        <div id="bell-result-content" class="w-full max-w-md p-6 rounded-lg shadow-xl text-center">
+            <h2 id="bell-result-title" class="text-3xl font-bold mb-4"></h2>
+            <p id="bell-result-hitter" class="text-xl mb-2"></p>
+            <p id="bell-result-consequence" class="text-lg"></p>
+        </div>
+    </div>
+
+</div>
+</body>
+</html>
